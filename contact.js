@@ -1,12 +1,34 @@
 // contact.js — Handles Besztweb's quick quote request form submission
+// Includes client-side anti-spam signals (time-trap, interaction check, JS token).
 (function () {
   var form = document.getElementById('quote-form');
   var statusEl = document.getElementById('quote-status');
   var submitBtn = document.getElementById('quoteSubmitBtn');
   if (!form || !statusEl || !submitBtn) return;
 
+  var formLoadedAt = Date.now();
+  var hasInteracted = false;
+
+  function markInteracted() {
+    hasInteracted = true;
+  }
+  form.addEventListener('focusin', markInteracted, { once: true });
+  form.addEventListener('pointerdown', markInteracted, { once: true });
+  form.addEventListener('keydown', markInteracted, { once: true });
+
   function isValidEmail(val) {
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(val || '').trim());
+  }
+
+  // Deterministic lightweight JS challenge token verified on the server
+  function computeToken(ts, email) {
+    var raw = String(ts) + '|bw26|' + String(email || '').trim().toLowerCase();
+    var h = 2166136261;
+    for (var i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
   }
 
   function getDict() {
@@ -19,13 +41,15 @@
           formSubmitting: 'Sending...',
           formSuccess: 'Thank you for your inquiry! I\'ll get back to you shortly.',
           formError: 'Failed to send message. Please write directly to szia.besztweb@gmail.com!',
-          formValidationError: 'Please fill out the required fields and verify your email address!'
+          formValidationError: 'Please fill out the required fields and verify your email address!',
+          formRateLimitError: 'Too many requests. Please wait a few minutes and try again.'
         }
       : {
           formSubmitting: 'Küldés folyamatban...',
           formSuccess: 'Köszönöm az ajánlatkérést! Hamarosan válaszolok az e-mailedre.',
           formError: 'Nem sikerült elküldeni az üzenetet. Kérlek írj közvetlenül a szia.besztweb@gmail.com címre!',
-          formValidationError: 'Kérlek töltsd ki a kötelező mezőket és ellenőrizd az e-mail címet!'
+          formValidationError: 'Kérlek töltsd ki a kötelező mezőket és ellenőrizd az e-mail címet!',
+          formRateLimitError: 'Túl sok próbálkozás rövid időn belül. Kérlek várj pár percet, majd próbáld újra!'
         };
   }
 
@@ -37,13 +61,13 @@
     var emailInput = document.getElementById('quote-email');
     var phoneInput = document.getElementById('quote-phone');
     var messageInput = document.getElementById('quote-message');
-    var botcheckInput = form.querySelector('[name="botcheck"]');
+    var hpInput = form.querySelector('[name="website"]');
 
     var name = (nameInput ? nameInput.value : '').trim();
     var email = (emailInput ? emailInput.value : '').trim();
     var phone = (phoneInput ? phoneInput.value : '').trim();
     var message = (messageInput ? messageInput.value : '').trim();
-    var botcheck = botcheckInput ? botcheckInput.value : '';
+    var website = hpInput ? hpInput.value : '';
 
     var serviceEl = form.querySelector('input[name="service"]:checked');
     var service = serviceEl ? serviceEl.value : 'Új weboldal';
@@ -96,13 +120,24 @@
           phone: phone,
           service: service,
           message: message,
-          botcheck: botcheck,
-          lang: activeLang
+          website: website,
+          lang: activeLang,
+          _ts: formLoadedAt,
+          _tk: computeToken(formLoadedAt, email),
+          _hi: hasInteracted ? 1 : 0
         })
       });
 
       var data = {};
       try { data = await res.json(); } catch (err) {}
+
+      if (res.status === 429) {
+        statusEl.setAttribute('data-state', 'error');
+        statusEl.textContent = dict.formRateLimitError || (activeLang === 'en'
+          ? 'Too many requests. Please wait a few minutes and try again.'
+          : 'Túl sok próbálkozás rövid időn belül. Kérlek várj pár percet, majd próbáld újra!');
+        return;
+      }
 
       if (!res.ok || data.ok === false) {
         throw new Error(data.error || 'Request failed');
@@ -112,6 +147,7 @@
       statusEl.setAttribute('data-state', 'success');
       statusEl.textContent = dict.formSuccess;
       form.reset();
+      formLoadedAt = Date.now();
 
       // Reset checked radio to first option
       var firstRadio = form.querySelector('input[name="service"]');

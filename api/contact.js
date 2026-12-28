@@ -1,6 +1,22 @@
 // /api/contact.js — Besztweb contact & quote request handler (Vercel Serverless Function)
 // Sends inquiry emails via Resend (https://resend.com) to szia.besztweb@gmail.com
 // and sends an automatic confirmation email to the user.
+//
+// Multi-layer anti-spam protection (0-config, invisible):
+//   1. Origin / Referer check (blocks direct cross-origin/scripted POSTs)
+//   2. Realistic honeypot fields (`website`, `botcheck`)
+//   3. Time-trap (< 2.5s or > 24h) + JS challenge token (`_tk`) + interaction signal (`_hi`)
+//   4. Content & link heuristics (blocks URLs in name, multiple URLs, shorteners, HTML/BBCode, spam keywords, Cyrillic spam)
+//   5. In-memory IP & email rate limiting (per warm lambda instance)
+
+const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_PER_IP = 3;
+const MAX_PER_EMAIL = 2;
+const MIN_SUBMIT_MS = 2500; // 2.5 seconds
+const MAX_SUBMIT_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+const ipHits = new Map();
+const emailHits = new Map();
 
 function escapeHtml(str) {
   return String(str == null ? '' : str)
@@ -11,10 +27,140 @@ function escapeHtml(str) {
     .replace(/'/g, '&#039;');
 }
 
+function computeToken(ts, email) {
+  const raw = String(ts) + '|bw26|' + String(email || '').trim().toLowerCase();
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function isAllowedOrigin(req) {
+  const origin = String(req.headers.origin || '').toLowerCase();
+  const referer = String(req.headers.referer || '').toLowerCase();
+  const source = origin || referer;
+  if (!source) return false;
+
+  const allowedPatterns = [
+    /^https:\/\/(www\.)?beszterczey\.com(\/|$)/,
+    /^https:\/\/besztweb[a-z0-9-]*\.vercel\.app(\/|$)/,
+    /^http:\/\/localhost(:\d+)?(\/|$)/,
+    /^http:\/\/127\.0\.0\.1(:\d+)?(\/|$)/
+  ];
+  return allowedPatterns.some((re) => re.test(source));
+}
+
+function getClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return String(req.headers['x-real-ip'] || req.socket?.remoteAddress || 'unknown');
+}
+
+function checkRateLimit(map, key, maxHits, now) {
+  if (!key || key === 'unknown') return false;
+  if (map.size > 500) {
+    for (const [k, list] of map.entries()) {
+      const fresh = list.filter((t) => now - t < RATE_WINDOW_MS);
+      if (fresh.length === 0) map.delete(k);
+      else map.set(k, fresh);
+    }
+  }
+  const prev = (map.get(key) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (prev.length >= maxHits) {
+    map.set(key, prev);
+    return true;
+  }
+  prev.push(now);
+  map.set(key, prev);
+  return false;
+}
+
+function detectSpamContent({ name, email, message }) {
+  const nameStr = String(name || '').trim();
+  const msgStr = String(message || '').trim();
+  const combinedLower = (nameStr + ' ' + msgStr).toLowerCase();
+
+  // 1. Length sanity
+  if (nameStr.length > 120) return 'name_too_long';
+  if (msgStr.length < 4 || msgStr.length > 4000) return 'message_length_invalid';
+
+  // 2. URLs or domains in the name field (classic spammer pattern)
+  if (/(https?:\/\/|www\.|\.(com|net|org|ru|xyz|top|click|info|biz|io|me|ly)\b)/i.test(nameStr)) {
+    return 'url_in_name';
+  }
+
+  // 3. HTML or BBCode links in message
+  if (/(<a\s+href|\[url=|\[link=|<script|<iframe)/i.test(msgStr)) {
+    return 'markup_link';
+  }
+
+  // 4. URL shorteners, messaging spam links & high-risk spam TLDs
+  const blockedDomains = /(bit\.ly|tinyurl\.com|t\.me\/|wa\.me\/|rb\.gy|cutt\.ly|shorturl\.at|goo\.gl|ow\.ly|is\.gd|telegra\.ph|linktr\.ee|t\.co\/|\.[a-z0-9-]+\.(ru|xyz|top|icu|click|loan|gq|tk|ml|cf|pw)\b)/i;
+  if (blockedDomains.test(combinedLower)) {
+    return 'blocked_domain_or_shortener';
+  }
+
+  // 5. Count URLs in message (allow at most 1 clean URL, e.g. client's own site)
+  const urlMatches = msgStr.match(/(https?:\/\/[^\s]+|www\.[^\s]+)/gi) || [];
+  if (urlMatches.length >= 2) {
+    return 'too_many_urls';
+  }
+
+  // 6. Common spam phrases (SEO/crypto/gambling/adult/cold-bot templates)
+  const spamKeywords = [
+    /\bseo\s+(service|expert|agency|package|audit|ranking)/i,
+    /\bfirst\s+page\s+of\s+google\b/i,
+    /\bbuy\s+backlinks\b/i,
+    /\bguest\s+post(ing|s)?\b/i,
+    /\blink\s+building\b/i,
+    /\bdomain\s+authority\b/i,
+    /\bincrease\s+(your\s+)?(website\s+)?traffic\b/i,
+    /\brank\s+your\s+(site|website)\b/i,
+    /\b(crypto|bitcoin|usdt|forex|binary\s+options|trading\s+bot)\b/i,
+    /\b(casino|gambling|slot\s+machine|betting|poker)\b/i,
+    /\b(viagra|cialis|porn|xxx|escort|adult\s+dating|onlyfans)\b/i,
+    /\b(make\s+money\s+online|passive\s+income|free\s+money|loan\s+offer|quick\s+cash)\b/i,
+    /\b(whatsapp\s+me|contact\s+me\s+on\s+telegram|dm\s+me\s+on)\b/i,
+    /\b(click\s+here\s+to\s+claim|unsubscribe\s+here|opt[\s-]out)\b/i
+  ];
+  for (const re of spamKeywords) {
+    if (re.test(combinedLower)) {
+      return 'spam_keyword';
+    }
+  }
+
+  // 7. Cyrillic spam (Besztweb is HU/EN only)
+  const cyrillicMatches = msgStr.match(/[\u0400-\u04FF]/g) || [];
+  if (cyrillicMatches.length >= 6) {
+    return 'cyrillic_spam';
+  }
+
+  // 8. Gibberish / random-case bot strings (e.g. "xK9pQmVzRtLwN" with no spaces in long name/msg)
+  if (nameStr.length >= 18 && !/\s/.test(nameStr) && /[A-Z].*[a-z].*[A-Z]/.test(nameStr)) {
+    return 'gibberish_name';
+  }
+
+  return null;
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ ok: false, error: 'method_not_allowed' });
+  }
+
+  // Layer 1: Origin / Referer check
+  if (!isAllowedOrigin(req)) {
+    console.warn('[SPAM BLOCKED] disallowed_origin:', {
+      origin: req.headers.origin || null,
+      referer: req.headers.referer || null,
+      ip: getClientIp(req)
+    });
+    return res.status(200).json({ ok: true });
   }
 
   let body = req.body;
@@ -23,10 +169,12 @@ module.exports = async (req, res) => {
   }
   body = body || {};
 
-  const { name, email, phone, service, message, botcheck, lang } = body;
+  const { name, email, phone, service, message, website, botcheck, lang, _ts, _tk, _hi } = body;
+  const ip = getClientIp(req);
 
-  // Honeypot spam check: hidden field for automated bots
-  if (botcheck) {
+  // Layer 2: Honeypot check (both new realistic `website` and legacy `botcheck`)
+  if (website || botcheck) {
+    console.warn('[SPAM BLOCKED] honeypot_triggered:', { ip, email });
     return res.status(200).json({ ok: true });
   }
 
@@ -35,14 +183,57 @@ module.exports = async (req, res) => {
     return res.status(400).json({ ok: false, error: 'missing_fields' });
   }
 
+  const cleanEmail = String(email).trim().toLowerCase();
   const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailPattern.test(String(email).trim())) {
+  if (!emailPattern.test(cleanEmail)) {
     return res.status(400).json({ ok: false, error: 'invalid_email' });
+  }
+
+  // Layer 3: Time-trap + JS token + interaction check
+  const now = Date.now();
+  const loadedAt = Number(_ts);
+  const elapsed = now - loadedAt;
+  const expectedToken = computeToken(_ts, cleanEmail);
+
+  if (
+    !loadedAt ||
+    !Number.isFinite(loadedAt) ||
+    elapsed < MIN_SUBMIT_MS ||
+    elapsed > MAX_SUBMIT_MS ||
+    String(_tk || '') !== expectedToken ||
+    _hi !== 1
+  ) {
+    console.warn('[SPAM BLOCKED] timing_or_token_failed:', {
+      ip,
+      email: cleanEmail,
+      elapsed,
+      tokenMatch: String(_tk || '') === expectedToken,
+      interacted: _hi
+    });
+    return res.status(200).json({ ok: true });
+  }
+
+  // Layer 4: Content & link spam heuristics
+  const spamReason = detectSpamContent({ name, email: cleanEmail, message });
+  if (spamReason) {
+    console.warn('[SPAM BLOCKED] content_heuristic:', {
+      reason: spamReason,
+      ip,
+      email: cleanEmail,
+      name: String(name).slice(0, 60)
+    });
+    return res.status(200).json({ ok: true });
+  }
+
+  // Layer 5: In-memory IP & email rate limiting
+  if (checkRateLimit(ipHits, ip, MAX_PER_IP, now) || checkRateLimit(emailHits, cleanEmail, MAX_PER_EMAIL, now)) {
+    console.warn('[SPAM BLOCKED] rate_limited:', { ip, email: cleanEmail });
+    return res.status(429).json({ ok: false, error: 'rate_limited' });
   }
 
   const apiKey = process.env.RESEND_API_KEY;
   const toAddress = process.env.CONTACT_TO_EMAIL || 'szia.besztweb@gmail.com';
-  
+
   // Format and sanitize fromAddress to avoid Resend 422 validation errors
   let rawFrom = (process.env.CONTACT_FROM_EMAIL || '').trim();
   let fromAddress = 'Besztweb Ajánlatkérés <onboarding@resend.dev>';
@@ -60,13 +251,13 @@ module.exports = async (req, res) => {
   if (!apiKey) {
     console.warn(
       'RESEND_API_KEY is not configured in Vercel environment variables. Running in demo mode:',
-      { name, email, phone, service, message }
+      { name, email: cleanEmail, phone, service, message }
     );
     return res.status(200).json({ ok: true, demo: true });
   }
 
   const safeName = escapeHtml(name);
-  const safeEmail = escapeHtml(email);
+  const safeEmail = escapeHtml(cleanEmail);
   const safePhone = escapeHtml(phone || 'Nincs megadva');
   const safeService = escapeHtml(service || 'Nincs megadva');
   const safeMessage = escapeHtml(message).replace(/\n/g, '<br>');
@@ -248,15 +439,15 @@ module.exports = async (req, res) => {
       body: JSON.stringify({
         from: fromAddress,
         to: [toAddress],
-        reply_to: email,
+        reply_to: cleanEmail,
         subject: `Új ajánlatkérés: ${name} (${service || 'Általános'})`,
         html: notifyHtml
       })
     });
 
     if (!notifyResp.ok) {
-      const errText = await resendResp.text();
-      console.error('Resend API error:', resendResp.status, errText);
+      const errText = await notifyResp.text();
+      console.error('Resend API error:', notifyResp.status, errText);
       return res.status(502).json({ ok: false, error: 'email_send_failed' });
     }
 
@@ -270,7 +461,7 @@ module.exports = async (req, res) => {
         },
         body: JSON.stringify({
           from: fromAddress,
-          to: [email],
+          to: [cleanEmail],
           reply_to: 'szia.besztweb@gmail.com',
           subject: confirmSubject,
           html: confirmHtml
