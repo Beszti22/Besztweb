@@ -1,13 +1,18 @@
 // contact.js — Handles Besztweb's quick quote request form submission
-// Includes client-side anti-spam signals (time-trap, interaction check, JS token).
+// Includes Cloudflare Turnstile (auto-loaded when TURNSTILE_SITE_KEY is configured in Vercel)
+// plus client-side anti-spam signals (time-trap, interaction check, JS token).
 (function () {
   var form = document.getElementById('quote-form');
   var statusEl = document.getElementById('quote-status');
   var submitBtn = document.getElementById('quoteSubmitBtn');
+  var turnstileContainer = document.getElementById('turnstile-widget');
   if (!form || !statusEl || !submitBtn) return;
 
   var formLoadedAt = Date.now();
   var hasInteracted = false;
+  var turnstileEnabled = false;
+  var turnstileWidgetId = null;
+  var turnstileToken = '';
 
   function markInteracted() {
     hasInteracted = true;
@@ -15,6 +20,47 @@
   form.addEventListener('focusin', markInteracted, { once: true });
   form.addEventListener('pointerdown', markInteracted, { once: true });
   form.addEventListener('keydown', markInteracted, { once: true });
+
+  // Dynamically load Cloudflare Turnstile if TURNSTILE_SITE_KEY is set on the server
+  if (turnstileContainer) {
+    fetch('/api/contact', { method: 'GET' })
+      .then(function (r) { return r.ok ? r.json() : {}; })
+      .then(function (cfg) {
+        var siteKey = cfg && cfg.turnstileSiteKey ? String(cfg.turnstileSiteKey).trim() : '';
+        if (!siteKey) return;
+        turnstileEnabled = true;
+
+        function renderWidget() {
+          if (!window.turnstile || turnstileWidgetId !== null) return;
+          turnstileWidgetId = window.turnstile.render(turnstileContainer, {
+            sitekey: siteKey,
+            theme: 'dark',
+            appearance: 'interaction-only',
+            callback: function (token) {
+              turnstileToken = token || '';
+            },
+            'expired-callback': function () {
+              turnstileToken = '';
+            },
+            'error-callback': function () {
+              turnstileToken = '';
+            }
+          });
+        }
+
+        if (window.turnstile) {
+          renderWidget();
+        } else {
+          window.__onTurnstileLoad = renderWidget;
+          var s = document.createElement('script');
+          s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=__onTurnstileLoad';
+          s.async = true;
+          s.defer = true;
+          document.head.appendChild(s);
+        }
+      })
+      .catch(function () { /* Turnstile optional until configured */ });
+  }
 
   function isValidEmail(val) {
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(val || '').trim());
@@ -42,14 +88,16 @@
           formSuccess: 'Thank you for your inquiry! I\'ll get back to you shortly.',
           formError: 'Failed to send message. Please write directly to szia.besztweb@gmail.com!',
           formValidationError: 'Please fill out the required fields and verify your email address!',
-          formRateLimitError: 'Too many requests. Please wait a few minutes and try again.'
+          formRateLimitError: 'Too many requests. Please wait a few minutes and try again.',
+          formTurnstileError: 'Security check is still running or failed. Please wait a moment and try again.'
         }
       : {
           formSubmitting: 'Küldés folyamatban...',
           formSuccess: 'Köszönöm az ajánlatkérést! Hamarosan válaszolok az e-mailedre.',
           formError: 'Nem sikerült elküldeni az üzenetet. Kérlek írj közvetlenül a szia.besztweb@gmail.com címre!',
           formValidationError: 'Kérlek töltsd ki a kötelező mezőket és ellenőrizd az e-mail címet!',
-          formRateLimitError: 'Túl sok próbálkozás rövid időn belül. Kérlek várj pár percet, majd próbáld újra!'
+          formRateLimitError: 'Túl sok próbálkozás rövid időn belül. Kérlek várj pár percet, majd próbáld újra!',
+          formTurnstileError: 'A biztonsági ellenőrzés még folyamatban van vagy sikertelen. Kérlek várj egy pillanatot és próbáld újra!'
         };
   }
 
@@ -98,6 +146,20 @@
       return;
     }
 
+    var currentTurnstileToken = turnstileToken;
+    if (turnstileEnabled && !currentTurnstileToken && window.turnstile && turnstileWidgetId !== null) {
+      try {
+        currentTurnstileToken = window.turnstile.getResponse(turnstileWidgetId) || '';
+      } catch (err) {}
+    }
+    if (turnstileEnabled && !currentTurnstileToken) {
+      statusEl.setAttribute('data-state', 'error');
+      statusEl.textContent = dict.formTurnstileError || (activeLang === 'en'
+        ? 'Security check is still running or failed. Please wait a moment and try again.'
+        : 'A biztonsági ellenőrzés még folyamatban van vagy sikertelen. Kérlek várj egy pillanatot és próbáld újra!');
+      return;
+    }
+
     // Pending state
     submitBtn.disabled = true;
     var btnTextEl = submitBtn.querySelector('.btn-text');
@@ -124,7 +186,8 @@
           lang: activeLang,
           _ts: formLoadedAt,
           _tk: computeToken(formLoadedAt, email),
-          _hi: hasInteracted ? 1 : 0
+          _hi: hasInteracted ? 1 : 0,
+          cfTurnstileToken: currentTurnstileToken
         })
       });
 
@@ -139,6 +202,18 @@
         return;
       }
 
+      if (res.status === 403 && data.error === 'turnstile_failed') {
+        statusEl.setAttribute('data-state', 'error');
+        statusEl.textContent = dict.formTurnstileError || (activeLang === 'en'
+          ? 'Security verification failed. Please try again.'
+          : 'A biztonsági ellenőrzés sikertelen. Kérlek próbáld újra!');
+        if (window.turnstile && turnstileWidgetId !== null) {
+          turnstileToken = '';
+          window.turnstile.reset(turnstileWidgetId);
+        }
+        return;
+      }
+
       if (!res.ok || data.ok === false) {
         throw new Error(data.error || 'Request failed');
       }
@@ -148,6 +223,10 @@
       statusEl.textContent = dict.formSuccess;
       form.reset();
       formLoadedAt = Date.now();
+      if (window.turnstile && turnstileWidgetId !== null) {
+        turnstileToken = '';
+        window.turnstile.reset(turnstileWidgetId);
+      }
 
       // Reset checked radio to first option
       var firstRadio = form.querySelector('input[name="service"]');

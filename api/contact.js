@@ -2,7 +2,8 @@
 // Sends inquiry emails via Resend (https://resend.com) to szia.besztweb@gmail.com
 // and sends an automatic confirmation email to the user.
 //
-// Multi-layer anti-spam protection (0-config, invisible):
+// Multi-layer anti-spam protection:
+//   0. Cloudflare Turnstile verification (active automatically when TURNSTILE_SECRET_KEY is set in Vercel)
 //   1. Origin / Referer check (blocks direct cross-origin/scripted POSTs)
 //   2. Realistic honeypot fields (`website`, `botcheck`)
 //   3. Time-trap (< 2.5s or > 24h) + JS challenge token (`_tk`) + interaction signal (`_hi`)
@@ -79,6 +80,23 @@ function checkRateLimit(map, key, maxHits, now) {
   return false;
 }
 
+async function verifyTurnstile(token, ip, secretKey) {
+  if (!token) return { success: false, codes: ['missing-input-response'] };
+  const params = new URLSearchParams();
+  params.append('secret', secretKey);
+  params.append('response', String(token));
+  if (ip && ip !== 'unknown') {
+    params.append('remoteip', ip);
+  }
+  const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString()
+  });
+  const data = await resp.json().catch(() => ({}));
+  return { success: Boolean(data.success), codes: data['error-codes'] || [] };
+}
+
 function detectSpamContent({ name, email, message }) {
   const nameStr = String(name || '').trim();
   const msgStr = String(message || '').trim();
@@ -149,8 +167,16 @@ function detectSpamContent({ name, email, message }) {
 }
 
 module.exports = async (req, res) => {
+  // Public config endpoint for Cloudflare Turnstile Site Key (no secrets exposed)
+  if (req.method === 'GET') {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.status(200).json({
+      turnstileSiteKey: (process.env.TURNSTILE_SITE_KEY || '').trim()
+    });
+  }
+
   if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
+    res.setHeader('Allow', 'GET, POST');
     return res.status(405).json({ ok: false, error: 'method_not_allowed' });
   }
 
@@ -170,7 +196,7 @@ module.exports = async (req, res) => {
   }
   body = body || {};
 
-  const { name, email, phone, service, message, website, botcheck, lang, _ts, _tk, _hi } = body;
+  const { name, email, phone, service, message, website, botcheck, lang, _ts, _tk, _hi, cfTurnstileToken } = body;
   const ip = getClientIp(req);
 
   // Layer 2: Honeypot check (both new realistic `website` and legacy `botcheck`)
@@ -188,6 +214,21 @@ module.exports = async (req, res) => {
   const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   if (!emailPattern.test(cleanEmail)) {
     return res.status(400).json({ ok: false, error: 'invalid_email' });
+  }
+
+  // Layer 0 / Cloudflare Turnstile verification (enforced whenever TURNSTILE_SECRET_KEY is configured)
+  const turnstileSecret = (process.env.TURNSTILE_SECRET_KEY || '').trim();
+  if (turnstileSecret) {
+    try {
+      const check = await verifyTurnstile(cfTurnstileToken, ip, turnstileSecret);
+      if (!check.success) {
+        console.warn('[SPAM BLOCKED] turnstile_failed:', { ip, email: cleanEmail, codes: check.codes });
+        return res.status(403).json({ ok: false, error: 'turnstile_failed' });
+      }
+    } catch (tsErr) {
+      console.error('Turnstile verification error:', tsErr);
+      return res.status(502).json({ ok: false, error: 'turnstile_error' });
+    }
   }
 
   // Layer 3: Time-trap + JS token + interaction check
