@@ -6,7 +6,7 @@
 //   1. Origin / Referer check (blocks direct cross-origin/scripted POSTs)
 //   2. Realistic honeypot fields (`website`, `botcheck`)
 //   3. Time-trap (< 2.5s or > 24h) + JS challenge token (`_tk`) + interaction signal (`_hi`)
-//   4. Content & link heuristics (blocks URLs in name, multiple URLs, shorteners, HTML/BBCode, spam keywords, Cyrillic spam)
+//   4. Content & link heuristics (blocks URLs in name, multiple URLs, redirectors like share.google, HTML/BBCode, spam/phish keywords, Cyrillic spam)
 //   5. In-memory IP & email rate limiting (per warm lambda instance)
 
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
@@ -93,13 +93,13 @@ function detectSpamContent({ name, email, message }) {
     return 'url_in_name';
   }
 
-  // 3. HTML or BBCode links in message
-  if (/(<a\s+href|\[url=|\[link=|<script|<iframe)/i.test(msgStr)) {
-    return 'markup_link';
+  // 3. HTML, BBCode, or spam arrow-wrapped links (e.g. "> https://... <<")
+  if (/(<a\s+href|\[url=|\[link=|<script|<iframe|>\s*https?:\/\/|https?:\/\/[^\s]+\s*<<)/i.test(msgStr)) {
+    return 'markup_or_arrow_link';
   }
 
-  // 4. URL shorteners, messaging spam links & high-risk spam TLDs
-  const blockedDomains = /(bit\.ly|tinyurl\.com|t\.me\/|wa\.me\/|rb\.gy|cutt\.ly|shorturl\.at|goo\.gl|ow\.ly|is\.gd|telegra\.ph|linktr\.ee|t\.co\/|\.[a-z0-9-]+\.(ru|xyz|top|icu|click|loan|gq|tk|ml|cf|pw)\b)/i;
+  // 4. URL shorteners, redirectors (including share.google), messaging spam links & high-risk spam TLDs
+  const blockedDomains = /(share\.google|forms\.gle|docs\.google\.com\/forms|sites\.google\.com|bit\.ly|tinyurl\.com|tiny\.cc|t\.me\/|wa\.me\/|rb\.gy|cutt\.ly|shorturl\.at|short\.io|rebrand\.ly|goo\.gl|goo\.su|ow\.ly|is\.gd|v\.gd|u\.to|clck\.ru|surl\.li|lnkd\.in|qrco\.de|snip\.ly|bl\.ink|buff\.ly|telegra\.ph|linktr\.ee|t\.co\/|\.[a-z0-9-]+\.(ru|xyz|top|icu|click|loan|gq|tk|ml|cf|pw)\b)/i;
   if (blockedDomains.test(combinedLower)) {
     return 'blocked_domain_or_shortener';
   }
@@ -110,7 +110,7 @@ function detectSpamContent({ name, email, message }) {
     return 'too_many_urls';
   }
 
-  // 6. Common spam phrases (SEO/crypto/gambling/adult/cold-bot templates)
+  // 6. Common spam & phishing phrases (SEO/crypto/gambling/adult/promo-bot templates)
   const spamKeywords = [
     /\bseo\s+(service|expert|agency|package|audit|ranking)/i,
     /\bfirst\s+page\s+of\s+google\b/i,
@@ -125,7 +125,8 @@ function detectSpamContent({ name, email, message }) {
     /\b(viagra|cialis|porn|xxx|escort|adult\s+dating|onlyfans)\b/i,
     /\b(make\s+money\s+online|passive\s+income|free\s+money|loan\s+offer|quick\s+cash)\b/i,
     /\b(whatsapp\s+me|contact\s+me\s+on\s+telegram|dm\s+me\s+on)\b/i,
-    /\b(click\s+here\s+to\s+claim|unsubscribe\s+here|opt[\s-]out)\b/i
+    /\b(click\s+here\s+to\s+claim|unsubscribe\s+here|opt[\s-]out)\b/i,
+    /\b(reveal\s+a\s+special|new\s+benefit\s+with\s+you\s+in\s+mind|uncover\s+more|claim\s+your\s+(reward|prize|bonus|gift)|selected\s+for\s+you|exclusive\s+reward)\b/i
   ];
   for (const re of spamKeywords) {
     if (re.test(combinedLower)) {
